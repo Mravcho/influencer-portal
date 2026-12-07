@@ -81,7 +81,17 @@ export default function ProductRequestsPage() {
   const defaultPaidUnit = (r) =>
     Number(r.paid_quantity) > 0
       ? Number(r.paid_total) / Number(r.paid_quantity)
-      : Number(r.product?.price || 0) * (1 - Number(r.product?.paid_discount_pct || 0) / 100)
+      : basePrice(r) * (1 - Number(r.product?.paid_discount_pct || 0) / 100)
+
+  // Вариант (цвят, размер…) за заявката в конструктора: изборът на админа →
+  // изборът на инфлуенсъра → първият наличен в Shopify
+  const defaultVariantId = (r) => {
+    const vs = r.variants || []
+    if (vs.some(v => v.id === String(r.shopify_variant_id || ''))) return String(r.shopify_variant_id)
+    return vs.find(v => v.can_order)?.id || ''
+  }
+  const variantChoice = (r) => merge?.variants?.[r.id] ?? defaultVariantId(r)
+  const setVariant = (id, variantId) => setMerge(m => ({ ...m, variants: { ...m.variants, [id]: variantId } }))
 
   // Отваря конструктора на поръчка за дадена заявка (одобрение + евентуално обединяване + доп. продукти)
   const openOrder = (base) => {
@@ -91,6 +101,7 @@ export default function ProductRequestsPage() {
       influencerId:   base.influencer?.id,
       selectedIds:    [base.id],
       overrides:      {},
+      variants:       {},
       shippingFromId: base.id,
       extras:         [],
     })
@@ -153,6 +164,17 @@ export default function ProductRequestsPage() {
       setMsg({ type: 'error', text: 'Избери поне 1 заявка.' })
       return
     }
+    // Продукт с няколко варианта → вариантът трябва да е избран
+    const variants = {}
+    for (const r of requests) {
+      if (!merge.selectedIds.includes(r.id) || !r.variants) continue
+      const v = variantChoice(r)
+      if (!v) {
+        setMsg({ type: 'error', text: `Избери вариант за „${r.product?.name}“.` })
+        return
+      }
+      variants[r.id] = v
+    }
     setMerge(m => ({ ...m, busy: true }))
     setMsg({})
     const overrides = {}
@@ -169,7 +191,7 @@ export default function ProductRequestsPage() {
     const res = await fetch('/api/admin/product-requests', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ids: merge.selectedIds, shippingFromId: merge.shippingFromId, overrides, extras }),
+      body: JSON.stringify({ ids: merge.selectedIds, shippingFromId: merge.shippingFromId, overrides, extras, variants }),
     })
     const data = await res.json()
     if (!res.ok) {
@@ -246,7 +268,14 @@ export default function ProductRequestsPage() {
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, marginBottom: 6, flexWrap: 'wrap' }}>
                     <div>
-                      <div style={{ fontWeight: 600, fontSize: 14 }}>{r.product?.name || '?'}</div>
+                      <div style={{ fontWeight: 600, fontSize: 14 }}>
+                        {r.product?.name || '?'}{r.variant_title ? ` · ${r.variant_title}` : ''}
+                      </div>
+                      {r.variants && !r.variant_title && (
+                        <div style={{ fontSize: 12, color: '#92400e' }}>
+                          Вариантът не е избран — избира се при създаване на поръчката
+                        </div>
+                      )}
                       <div style={{ fontSize: 12, color: 'var(--muted)' }}>
                         {r.influencer?.id ? (
                           <button
@@ -475,10 +504,35 @@ export default function ProductRequestsPage() {
                       <div style={{ flex: 1, minWidth: 0 }}>
                         <div style={{ fontWeight: 600 }}>{r.product?.name || '?'}</div>
                         <div style={{ fontSize: 12, color: 'var(--muted)' }}>
-                          Безплатно: {r.free_quantity} бр. · Платено: {r.paid_quantity} бр.
+                          {r.variant_title ? `Заявен вариант: ${r.variant_title} · ` : ''}Безплатно: {r.free_quantity} бр. · Платено: {r.paid_quantity} бр.
                         </div>
                       </div>
                     </label>
+
+                    {checked && r.variants && (() => {
+                      const chosen = r.variants.find(v => v.id === variantChoice(r))
+                      return (
+                        <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 8, paddingLeft: 24, flexWrap: 'wrap' }}>
+                          <label htmlFor={`variant-${r.id}`} style={{ fontSize: 12, color: 'var(--muted)' }}>Вариант:</label>
+                          <select
+                            id={`variant-${r.id}`}
+                            value={variantChoice(r)}
+                            onChange={e => setVariant(r.id, e.target.value)}
+                            style={{ width: 'auto', fontSize: 13 }}
+                          >
+                            {!chosen && <option value="">— избери —</option>}
+                            {r.variants.map(v => (
+                              <option key={v.id} value={v.id}>{v.title} — {variantStock(v)}</option>
+                            ))}
+                          </select>
+                          {chosen && !chosen.can_order && (
+                            <span style={{ fontSize: 12, color: '#991b1b', fontWeight: 600 }}>
+                              Няма наличност в Shopify — поръчката няма да мине
+                            </span>
+                          )}
+                        </div>
+                      )
+                    })()}
 
                     {checked && r.paid_quantity > 0 && (
                       <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 8, paddingLeft: 24, flexWrap: 'wrap' }}>
@@ -678,9 +732,21 @@ function AddressFix({ r, onSave, busy }) {
   )
 }
 
+// Каталожната цена, спрямо която е заявено: на избрания вариант, иначе на продукта
+function basePrice(r) {
+  const v = Number(r.variant_price)
+  return v > 0 ? v : Number(r.product?.price || 0)
+}
+
+// Наличността на вариант в Shopify — за падащото меню в конструктора
+function variantStock(v) {
+  if (!v.can_order) return 'изчерпан'
+  return v.available != null ? `${v.available} налични` : 'наличен'
+}
+
 // Процентът отстъпка, с който е заявено (от договорената цена в заявката)
 function agreedPct(r) {
-  const price = Number(r.product?.price || 0)
+  const price = basePrice(r)
   if (!(price > 0) || !(Number(r.paid_quantity) > 0)) return Number(r.product?.paid_discount_pct || 0)
   return Math.round((1 - Number(r.paid_total) / Number(r.paid_quantity) / price) * 100)
 }
