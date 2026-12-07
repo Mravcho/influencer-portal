@@ -21,6 +21,7 @@ const emptyForm = {
   send_password_reset: false,
   exclude_from_leaderboard: false,
   can_request_products: true,
+  always_free_products: false,
   product_discount_pct: '',
   category: 'influencers',
   share_link_target: '',
@@ -31,6 +32,8 @@ const emptyForm = {
 export default function AdminPage() {
   const router = useRouter()
   const [influencers, setInfluencers] = useState([])
+  // Сървърът връща полето само ако колоната съществува (миграцията е пусната)
+  const alwaysFreeAvailable = influencers.some(i => i.always_free_products !== undefined)
   const [tab, setTab]     = useState('influencers') // 'influencers'|'partners'|'cosmetics'|'form'
   // Подредба на списъка — помни се в браузъра, за да е същата и следващия път.
   const [sortBy, setSortBy] = useState(DEFAULT_INFLUENCER_SORT)
@@ -322,6 +325,7 @@ export default function AdminPage() {
       send_password_reset: false,
       exclude_from_leaderboard: inf.exclude_from_leaderboard === true,
       can_request_products: inf.can_request_products !== false,
+      always_free_products: inf.always_free_products === true,
       product_discount_pct: inf.product_discount_pct ?? '',
       category: inf.category || 'influencers',
       share_link_target: inf.share_link_target || '',
@@ -1283,6 +1287,24 @@ export default function AdminPage() {
                   Ако е изключено — може да заявява продукти само платено, с отстъпката от каталога (без безплатни бройки). Напр. партньори/козметици.
                 </p>
               </div>
+
+              {/* Показва се само след миграцията supabase/migration_always_free_products.sql */}
+              {alwaysFreeAvailable && (
+                <div>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 13 }}>
+                    <input
+                      type="checkbox"
+                      checked={form.always_free_products}
+                      onChange={e => setField('always_free_products', e.target.checked)}
+                      style={{ width: 'auto', cursor: 'pointer' }}
+                    />
+                    💚 Винаги безплатни продукти
+                  </label>
+                  <p style={{ fontSize: 11, color: 'var(--muted)', marginTop: 4 }}>
+                    Всяка заявена бройка е безплатна — без ограничение на бройките, без изчакване между заявките и без условие за поръчки/кликове. Има предимство пред „Безплатни продукти“ и отстъпката по-долу.
+                  </p>
+                </div>
+              )}
 
               <div>
                 <label style={labelStyle}>🏷 Отстъпка при заявка на продукти (%)</label>
