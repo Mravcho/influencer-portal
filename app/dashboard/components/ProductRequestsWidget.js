@@ -18,6 +18,8 @@ export default function ProductRequestsWidget({ viewId } = {}) {
   const [canRequest, setCanRequest]             = useState(true)
   // Акаунт без безплатни продукти (админ toggle) — заявява само с отстъпка
   const [freeDisabled, setFreeDisabled]         = useState(false)
+  // Акаунт с „Винаги безплатни продукти“ (админ toggle) — всяка бройка е безплатна
+  const [alwaysFree, setAlwaysFree]             = useState(false)
   // Плащане с изкараната комисионна: { supported, available }
   const [commissionPay, setCommissionPay]       = useState({ supported: false, available: 0 })
 
@@ -28,6 +30,7 @@ export default function ProductRequestsWidget({ viewId } = {}) {
       const data = await res.json()
       setCanRequest(data.can_request !== false)
       setFreeDisabled(!!data.free_disabled)
+      setAlwaysFree(!!data.always_free)
       setProducts(data.products || [])
       setFreeGate(data.free_gate || null)
       setCommissionPay(data.commission_payment || { supported: false, available: 0 })
@@ -47,7 +50,10 @@ export default function ProductRequestsWidget({ viewId } = {}) {
   useEffect(() => { load() }, [])
 
   const openRequest = (product) => {
-    setSelected({ product, qty: 1, shipping: { ...shippingDefaults }, payment: 'self' })
+    // Вариантът (цвят, размер…) се избира изрично; ако само един е наличен — той
+    const orderable = (product.variants || []).filter(v => v.can_order)
+    const variantId = orderable.length === 1 ? orderable[0].id : ''
+    setSelected({ product, qty: 1, variantId, shipping: { ...shippingDefaults }, payment: 'self' })
     setMsg({})
   }
 
@@ -63,6 +69,7 @@ export default function ProductRequestsWidget({ viewId } = {}) {
       body: JSON.stringify({
         product_id: selected.product.id,
         quantity:   selected.qty,
+        variant_id: selected.variantId || undefined,
         shipping:   selected.shipping,
         payment_method: paymentMethod,
       }),
@@ -87,6 +94,16 @@ export default function ProductRequestsWidget({ viewId } = {}) {
         <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: '.5px', marginBottom: 14 }}>
           🎁 Заяви продукт
         </div>
+
+        {/* Акаунт с винаги безплатни продукти */}
+        {alwaysFree && (
+          <div style={{
+            background: '#dcfce7', border: '1px solid #86efac', borderRadius: 10,
+            padding: '10px 14px', marginBottom: 14, fontSize: 13, color: '#166534',
+          }}>
+            🎁 Продуктите са безплатни за теб — заявявай каквото ти трябва.
+          </div>
+        )}
 
         {/* Акаунт без безплатни продукти */}
         {freeDisabled && (
@@ -130,7 +147,10 @@ export default function ProductRequestsWidget({ viewId } = {}) {
         )}
 
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(180px, 1fr))', gap: 12 }}>
-          {products.map(p => (
+          {products.map(p => {
+            // Продукт с варианти, от които нито един не е наличен в магазина
+            const soldOut = !!p.variants && !p.variants.some(v => v.can_order)
+            return (
             <div key={p.id} style={{
               background: 'var(--bg)', borderRadius: 12, padding: 12,
               display: 'flex', flexDirection: 'column', gap: 8,
@@ -147,22 +167,32 @@ export default function ProductRequestsWidget({ viewId } = {}) {
                 }}>📦</div>
               )}
               <div style={{ fontWeight: 600, fontSize: 13, lineHeight: 1.3 }}>{p.name}</div>
-              <div style={{ fontSize: 11, color: 'var(--muted)' }}>
-                {p.free_quantity > 0 && !freeLocked && !gateBlocked && !freeDisabled && (
-                  <>{p.free_quantity} бр. безпл. · </>
-                )}
-                {freeDisabled ? <>Отстъпка: -{p.paid_discount_pct}%</> : <>над безпл.: -{p.paid_discount_pct}%</>}
-              </div>
-              {!freeDisabled && (
+              {alwaysFree ? (
+                <div style={{ fontSize: 11, color: '#166534', fontWeight: 600 }}>Безплатно</div>
+              ) : (
+                <div style={{ fontSize: 11, color: 'var(--muted)' }}>
+                  {p.free_quantity > 0 && !freeLocked && !gateBlocked && !freeDisabled && (
+                    <>{p.free_quantity} бр. безпл. · </>
+                  )}
+                  {freeDisabled ? <>Отстъпка: -{p.paid_discount_pct}%</> : <>над безпл.: -{p.paid_discount_pct}%</>}
+                </div>
+              )}
+              {!freeDisabled && !alwaysFree && (
                 <div style={{ fontSize: 11, color: 'var(--muted)' }}>
                   Заключва безпл. за {p.request_interval_days}д
                 </div>
               )}
-              <button className="btn btn-sm btn-primary" onClick={() => openRequest(p)}>
-                Заяви
+              {p.variants && (
+                <div style={{ fontSize: 11, color: 'var(--muted)' }}>
+                  Варианти: {p.variants.map(v => v.title).join(', ')}
+                </div>
+              )}
+              <button className="btn btn-sm btn-primary" onClick={() => openRequest(p)} disabled={soldOut}>
+                {soldOut ? 'Изчерпан' : 'Заяви'}
               </button>
             </div>
-          ))}
+            )
+          })}
         </div>
       </div>
 
@@ -172,6 +202,9 @@ export default function ProductRequestsWidget({ viewId } = {}) {
           product={selected.product}
           qty={selected.qty}
           setQty={q => setSelected(s => ({ ...s, qty: q }))}
+          variantId={selected.variantId}
+          setVariantId={id => setSelected(s => ({ ...s, variantId: id }))}
+          alwaysFree={alwaysFree}
           shipping={selected.shipping}
           setShipping={patch => setSelected(s => ({ ...s, shipping: { ...s.shipping, ...patch } }))}
           onClose={closeRequest}
@@ -205,11 +238,17 @@ const LOCATION_PLACEHOLDER = {
   address:       'Град, пощенски код, кв., улица, №, ап. (напр. София 1715, Младост 4, бл. 471)',
 }
 
-function RequestModal({ product, qty, setQty, shipping, setShipping, onClose, onSubmit, submitting, msg, freeLocked, gateBlocked, freeDisabled, freeGate, payment, setPayment, commissionPay }) {
+function RequestModal({ product, qty, setQty, variantId, setVariantId, alwaysFree, shipping, setShipping, onClose, onSubmit, submitting, msg, freeLocked, gateBlocked, freeDisabled, freeGate, payment, setPayment, commissionPay }) {
+  // Вариант (цвят, размер…) — само за продукти с повече от един
+  const variants  = product.variants || []
+  const variant   = variants.find(v => v.id === variantId) || null
+  // Каталожната цена е на избрания вариант (може да се различава между вариантите)
+  const basePrice = Number(variant ? variant.price : product.price)
   const freeBlocked = !!freeLocked || !!gateBlocked || !!freeDisabled
-  const freeQty   = freeBlocked ? 0 : Math.min(qty, product.free_quantity)
+  // „Винаги безплатни продукти“ → цялото количество е безплатно
+  const freeQty   = alwaysFree ? qty : (freeBlocked ? 0 : Math.min(qty, product.free_quantity))
   const paidQty   = qty - freeQty
-  const unitPaid  = Number(product.price) * (1 - Number(product.paid_discount_pct) / 100)
+  const unitPaid  = basePrice * (1 - Number(product.paid_discount_pct) / 100)
   const paidTotal = Math.round(paidQty * unitPaid * 100) / 100
   // Комисионната покрива колкото има; остатъкът се плаща при получаване
   const available        = Math.max(0, Number(commissionPay?.available) || 0)
@@ -221,6 +260,7 @@ function RequestModal({ product, qty, setQty, shipping, setShipping, onClose, on
   // Офисът трябва да е избран от списъка (за да го разпознае middleware-ът)
   const locationValid = shipping.method === 'address' ? !!shipping.location?.trim() : isOfficeLabel(shipping.location)
   const formValid = shipping.method && shipping.recipient?.trim() && shipping.phone?.trim() && locationValid
+    && (variants.length === 0 || !!variant)
 
   return (
     <div
@@ -247,12 +287,45 @@ function RequestModal({ product, qty, setQty, shipping, setShipping, onClose, on
           <div>
             <div style={{ fontWeight: 600, fontSize: 15 }}>{product.name}</div>
             <div style={{ fontSize: 12, color: 'var(--muted)' }}>
-              Каталожна цена: {Number(product.price).toFixed(2)} €
+              Каталожна цена: {basePrice.toFixed(2)} €
             </div>
           </div>
         </div>
 
         {msg.text && <div className={`alert alert-${msg.type}`}>{msg.text}</div>}
+
+        {variants.length > 0 && (
+          <div style={{ marginBottom: 14 }}>
+            <label style={{ fontSize: 12, fontWeight: 600, color: 'var(--muted)', display: 'block', marginBottom: 5 }}>
+              Вариант *
+            </label>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+              {variants.map(v => {
+                const active = v.id === variantId
+                return (
+                  <button
+                    key={v.id}
+                    type="button"
+                    disabled={!v.can_order}
+                    aria-pressed={active}
+                    onClick={() => setVariantId(v.id)}
+                    style={{
+                      padding: '8px 10px', borderRadius: 8, fontSize: 12, textAlign: 'left', fontFamily: 'inherit',
+                      cursor: v.can_order ? 'pointer' : 'not-allowed', opacity: v.can_order ? 1 : 0.55,
+                      border: `1px solid ${active ? 'var(--accent)' : 'var(--border)'}`,
+                      background: active ? 'var(--accent-lt)' : 'var(--bg)',
+                      color: active ? 'var(--accent-dk)' : 'var(--text)',
+                      fontWeight: active ? 600 : 400,
+                    }}
+                  >
+                    {v.title}
+                    {!v.can_order && <span style={{ display: 'block', fontSize: 11, color: 'var(--muted)' }}>изчерпан</span>}
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+        )}
 
         <label style={{ fontSize: 12, fontWeight: 600, color: 'var(--muted)', display: 'block', marginBottom: 5 }}>
           Количество
@@ -292,12 +365,14 @@ function RequestModal({ product, qty, setQty, shipping, setShipping, onClose, on
               <span style={{ fontWeight: 600 }}>{freeQty} бр.</span>
             </div>
           )}
-          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
-            <span>{freeDisabled ? 'Цена' : 'Платено'} (с -{product.paid_discount_pct}%)</span>
-            <span style={{ fontWeight: 600 }}>
-              {paidQty} бр. × {unitPaid.toFixed(2)} €
-            </span>
-          </div>
+          {!alwaysFree && (
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
+              <span>{freeDisabled ? 'Цена' : 'Платено'} (с -{product.paid_discount_pct}%)</span>
+              <span style={{ fontWeight: 600 }}>
+                {paidQty} бр. × {unitPaid.toFixed(2)} €
+              </span>
+            </div>
+          )}
           <div style={{
             display: 'flex', justifyContent: 'space-between',
             paddingTop: 6, marginTop: 6, borderTop: '1px solid var(--border)',

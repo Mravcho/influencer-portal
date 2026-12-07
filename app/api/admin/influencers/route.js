@@ -7,7 +7,7 @@ import { createDiscountCode } from '@/lib/shopify'
 import { sendWelcomeEmail } from '@/lib/email'
 import { orderCommission } from '@/lib/commission'
 import { ensureDefaultLink } from '@/lib/share-links'
-import { productDiscountSupported } from '@/lib/product-payment'
+import { productDiscountSupported, alwaysFreeSupported } from '@/lib/product-payment'
 import { oldCodesSupported, codeColumns } from '@/lib/influencer-codes'
 
 export const dynamic = 'force-dynamic'
@@ -29,7 +29,7 @@ function normPct(v) {
 export async function GET() {
   const { data: influencers, error } = await supabaseAdmin
     .from('influencers')
-    .select(`id, name, username, promo_code, commission, platform, active, exclude_from_leaderboard, can_request_products, category, created_at, profile_url, avatar_url, banner_url, email, email_notifications, notes, share_link_target, contract_url, contract_filename, contract_uploaded_at, terms_accepted_at${await productDiscountSupported() ? ', product_discount_pct' : ''}${(await codeColumns()).map(c => `, ${c}`).join('')}`)
+    .select(`id, name, username, promo_code, commission, platform, active, exclude_from_leaderboard, can_request_products, category, created_at, profile_url, avatar_url, banner_url, email, email_notifications, notes, share_link_target, contract_url, contract_filename, contract_uploaded_at, terms_accepted_at${await productDiscountSupported() ? ', product_discount_pct' : ''}${await alwaysFreeSupported() ? ', always_free_products' : ''}${(await codeColumns()).map(c => `, ${c}`).join('')}`)
     .order('created_at', { ascending: false })
 
   if (error) return NextResponse.json({ error: error.message }, { status: 500 })
@@ -119,7 +119,7 @@ export async function POST(request) {
     email, email_notifications, exclude_from_leaderboard,
     can_request_products, category,
     share_link_target, contract_url, contract_filename,
-    customer_discount, collection_id, product_discount_pct,
+    customer_discount, collection_id, product_discount_pct, always_free_products,
   } = body
 
   // Промо кодът вече е опционален — за инфлуенсъри без commission setup.
@@ -184,6 +184,7 @@ export async function POST(request) {
       contract_filename:   contract_filename   || null,
       contract_uploaded_at: contract_url ? new Date().toISOString() : null,
       ...(await productDiscountSupported() ? { product_discount_pct: normPct(product_discount_pct) } : {}),
+      ...(await alwaysFreeSupported() ? { always_free_products: always_free_products === true } : {}),
     })
     .select('id, name, username, promo_code, commission, platform, email, share_link_target')
     .single()
@@ -248,6 +249,11 @@ export async function PATCH(request) {
   if ('product_discount_pct' in updates) {
     if (await productDiscountSupported()) updates.product_discount_pct = normPct(updates.product_discount_pct)
     else delete updates.product_discount_pct
+  }
+  // „Винаги безплатни продукти“: без колоната → не пращаме полето
+  if ('always_free_products' in updates) {
+    if (await alwaysFreeSupported()) updates.always_free_products = updates.always_free_products === true
+    else delete updates.always_free_products
   }
   if (rest.username) updates.username = rest.username.toLowerCase()
   if (rest.promo_code) updates.promo_code = rest.promo_code.toUpperCase()

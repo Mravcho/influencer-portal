@@ -77,7 +77,9 @@ export default function MyProductRequestsWidget() {
 
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, marginBottom: 2, flexWrap: 'wrap' }}>
-                  <div style={{ fontWeight: 600, fontSize: 13 }}>{r.product?.name || '?'}</div>
+                  <div style={{ fontWeight: 600, fontSize: 13 }}>
+                    {r.product?.name || '?'}{r.variant_title ? ` · ${r.variant_title}` : ''}
+                  </div>
                   <span style={{
                     background: badge.bg, color: badge.color,
                     padding: '2px 8px', borderRadius: 10, fontSize: 11, fontWeight: 600,

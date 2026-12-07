@@ -2,7 +2,8 @@ import { NextResponse } from 'next/server'
 import { supabaseAdmin } from '@/lib/supabase'
 import { sendProductRequestEmail } from '@/lib/email'
 import { getAdminNotifyEmails } from '@/lib/notify-emails'
-import { productPaymentSupported, partialPaymentSupported, influencerDiscountPct } from '@/lib/product-payment'
+import { productPaymentSupported, partialPaymentSupported, influencerDiscountPct, variantChoiceSupported, alwaysFreeSupported } from '@/lib/product-payment'
+import { loadProductVariants, hasVariantChoice, publicVariant, variantCanFill, withVariantTitle } from '@/lib/request-variants'
 import { calcAvailable } from '@/lib/payout-balance'
 import { buildMiddlewareShipping } from '@/lib/courier-offices'
 import { fetchAllRows } from '@/lib/order-status'
@@ -51,6 +52,21 @@ async function computeFreeGate(influencerId) {
   return { eligible, isFirst: false, ordersCount, clicksCount, threshold: CLICK_THRESHOLD }
 }
 
+// Настройки на акаунта за заявки (админ toggle-и в Edit на инфлуенсъра):
+//   alwaysFree   — „Винаги безплатни продукти“: всяка бройка е безплатна, без
+//                  заключване по интервал и без гейта за втори безплатен продукт
+//   freeDisabled — „Безплатни продукти“ изключено: само платено, с отстъпка
+async function requestSettings(influencerId) {
+  const alwaysFreeOk = await alwaysFreeSupported()
+  const { data: me } = await supabaseAdmin
+    .from('influencers')
+    .select(`can_request_products${alwaysFreeOk ? ', always_free_products' : ''}`)
+    .eq('id', influencerId)
+    .single()
+  const alwaysFree = alwaysFreeOk && me?.always_free_products === true
+  return { alwaysFree, freeDisabled: !alwaysFree && me?.can_request_products === false }
+}
+
 // GET → списък с продукти достъпни за този инфлуенсър + cooldown info за всеки
 export async function GET(request) {
   // Admin, който гледа профил на инфлуенсър (?viewId=), заявява от негово име
@@ -62,9 +78,7 @@ export async function GET(request) {
 
   // Админ toggle „Безплатни продукти“: изключен → заявява само платено, с отстъпката
   // от каталога (напр. козметици/партньори). Заявките като такива остават достъпни.
-  const { data: me } = await supabaseAdmin
-    .from('influencers').select('can_request_products').eq('id', influencerId).single()
-  const freeDisabled = me?.can_request_products === false
+  const { alwaysFree, freeDisabled } = await requestSettings(influencerId)
 
   // 1) Глобални активни продукти
   const { data: globalProducts } = await supabaseAdmin
@@ -96,6 +110,18 @@ export async function GET(request) {
     .map(p => (myPct === null ? p : { ...p, paid_discount_pct: myPct }))
     .sort((a, b) => a.name.localeCompare(b.name))
 
+  // Варианти (цвят, размер…) — само за продуктите с повече от един вариант
+  let products = allProducts
+  if (allProducts.length && await variantChoiceSupported()) {
+    const variantsByProduct = await loadProductVariants(allProducts.map(p => p.shopify_product_id))
+    if (variantsByProduct) {
+      products = allProducts.map(p => {
+        const variants = variantsByProduct[String(p.shopify_product_id)]
+        return hasVariantChoice(variants) ? { ...p, variants: variants.map(publicVariant) } : p
+      })
+    }
+  }
+
   // Глобален free lockout: най-скорошната заявка с free_quantity > 0 заключва безплатното
   // за всички продукти, до изтичане на интервала на ТОЗИ продукт.
   const { data: lastFreeReq } = await supabaseAdmin
@@ -111,7 +137,7 @@ export async function GET(request) {
   let freeLockedUntil = null
   let freeLockedDays  = 0
   let freeLockedFromName = null
-  if (lastFreeReq?.request_product?.request_interval_days) {
+  if (!alwaysFree && lastFreeReq?.request_product?.request_interval_days) {
     const reqAt    = new Date(lastFreeReq.requested_at).getTime()
     const lockedTo = reqAt + lastFreeReq.request_product.request_interval_days * 24 * 60 * 60 * 1000
     if (lockedTo > Date.now()) {
@@ -122,7 +148,9 @@ export async function GET(request) {
   }
 
   // Гейт за втори+ безплатен продукт (нужна поръчка или трафик)
-  const gate = await computeFreeGate(influencerId)
+  const gate = alwaysFree
+    ? { eligible: true, isFirst: false, ordersCount: 0, clicksCount: 0, threshold: CLICK_THRESHOLD }
+    : await computeFreeGate(influencerId)
 
   // Pre-fill за shipping формата: последно използваните стойности от инфлуенсъра
   const { data: shippingDefaults } = await supabaseAdmin
@@ -133,6 +161,7 @@ export async function GET(request) {
 
   return NextResponse.json({
     can_request:            true,
+    always_free:            alwaysFree,
     free_disabled:          freeDisabled,
     free_locked_until:      freeDisabled ? null : freeLockedUntil,
     free_days_remaining:    freeLockedDays,
@@ -144,7 +173,7 @@ export async function GET(request) {
       clicks_count:    gate.clicksCount,
       click_threshold: gate.threshold,
     },
-    products: allProducts,
+    products,
     // Може ли платената част да се плати с изкараната комисионна + колко има налично
     commission_payment: await productPaymentSupported()
       ? { supported: true, partial: await partialPaymentSupported(), available: (await calcAvailable(influencerId)).available }
@@ -158,7 +187,7 @@ export async function GET(request) {
   })
 }
 
-// POST { product_id, quantity } → създава заявка ако cooldown позволява
+// POST { product_id, quantity, variant_id?, shipping, payment_method } → създава заявка ако cooldown позволява
 // Връща { id, free_quantity, paid_quantity, paid_total, status }
 export async function POST(request) {
   // Admin, който гледа профил на инфлуенсър (?viewId=), заявява от негово име
@@ -168,12 +197,10 @@ export async function POST(request) {
   if (userRole === 'admin' && viewId) influencerId = viewId
   if (!influencerId) return NextResponse.json({ error: 'Не сте логнат' }, { status: 401 })
 
-  // Админ toggle „Безплатни продукти“: изключен → само платено, с отстъпка
-  const { data: me } = await supabaseAdmin
-    .from('influencers').select('can_request_products').eq('id', influencerId).single()
-  const freeDisabled = me?.can_request_products === false
+  // Админ toggle-и: „Винаги безплатни продукти“ / „Безплатни продукти“ изключено
+  const { alwaysFree, freeDisabled } = await requestSettings(influencerId)
 
-  const { product_id, quantity, shipping, payment_method } = await request.json()
+  const { product_id, quantity, shipping, payment_method, variant_id } = await request.json()
   const qty = parseInt(quantity)
   if (!product_id || !qty || qty < 1) {
     return NextResponse.json({ error: 'Невалидна заявка' }, { status: 400 })
@@ -231,11 +258,33 @@ export async function POST(request) {
     }
   }
 
+  // Вариант (цвят, размер…): при продукт с няколко варианта изборът е задължителен,
+  // а избраният трябва да е наличен в магазина — иначе Shopify ще откаже поръчката.
+  let variant = null
+  if (await variantChoiceSupported()) {
+    const variantsByProduct = await loadProductVariants([product.shopify_product_id])
+    const variants = variantsByProduct?.[String(product.shopify_product_id)]
+    if (hasVariantChoice(variants)) {
+      variant = variants.find(v => v.id === String(variant_id || '')) || null
+      if (!variant) {
+        return NextResponse.json({ error: 'Избери вариант на продукта.' }, { status: 400 })
+      }
+      if (!variantCanFill(variant, qty)) {
+        return NextResponse.json({
+          error: `Няма достатъчна наличност от „${variant.title}“. Избери друг вариант или по-малко количество.`,
+        }, { status: 400 })
+      }
+    } else if (!variantsByProduct && variant_id) {
+      // Shopify не отговори — не можем да потвърдим избрания вариант
+      return NextResponse.json({ error: 'Не успях да проверя наличността в магазина. Опитай пак след малко.' }, { status: 502 })
+    }
+  }
+
   // Глобален free lockout: ако последната заявка с free_quantity > 0 е още в интервал
   // → безплатното за този инфлуенсър е заключено за ВСИЧКИ продукти.
   // Платените (с -X%) се позволяват винаги — само свеждаме free_quantity до 0.
   let freeAllowed = !freeDisabled
-  if (freeAllowed && product.free_quantity > 0) {
+  if (!alwaysFree && freeAllowed && product.free_quantity > 0) {
     const { data: lastFreeReq } = await supabaseAdmin
       .from('product_requests')
       .select('requested_at, request_product:request_products(request_interval_days)')
@@ -260,11 +309,14 @@ export async function POST(request) {
   }
 
   // Изчисляваме безплатно / платено
-  const freeQty   = freeAllowed ? Math.min(qty, product.free_quantity) : 0
+  // „Винаги безплатни продукти“ → цялото количество е безплатно
+  const freeQty   = alwaysFree ? qty : (freeAllowed ? Math.min(qty, product.free_quantity) : 0)
   const paidQty   = qty - freeQty
   const myPct     = await influencerDiscountPct(influencerId)
   const discount  = myPct === null ? Number(product.paid_discount_pct) : myPct
-  const unitPaid  = Number(product.price) * (1 - discount / 100)
+  // Каталожната цена е на избрания вариант (вариантите може да са с различни цени)
+  const basePrice = variant ? variant.price : Number(product.price)
+  const unitPaid  = basePrice * (1 - discount / 100)
   const paidTotal = Math.round(paidQty * unitPaid * 100) / 100
 
   // Плащане с изкараната комисионна. Ако не стига — взимаме наличното, а остатъкът
@@ -299,6 +351,7 @@ export async function POST(request) {
       shipping_recipient: recipient,
       shipping_phone:     phone,
       shipping_location:  location,
+      ...(variant ? { shopify_variant_id: variant.id, variant_title: variant.title, variant_price: variant.price } : {}),
       ...(await productPaymentSupported() ? { payment_method: payWithCommission ? 'commission' : 'self' } : {}),
       ...(payWithCommission && await partialPaymentSupported() ? { paid_from_commission: fromCommission } : {}),
     })
@@ -338,7 +391,7 @@ export async function POST(request) {
       adminPortalUrl:  PORTAL_URL,
       influencerName:  inf.name,
       promoCode:       inf.promo_code,
-      productName:     product.name,
+      productName:     withVariantTitle(product.name, variant?.title),
       quantity:        qty,
       freeQty,
       paidQty,
