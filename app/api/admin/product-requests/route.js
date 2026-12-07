@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import { supabaseAdmin } from '@/lib/supabase'
-import { productPaymentSupported, partialPaymentSupported, commissionPart, agreedUnitPrice, agreedDiscountPct } from '@/lib/product-payment'
+import { productPaymentSupported, partialPaymentSupported, variantChoiceSupported, commissionPart, agreedUnitPrice, agreedDiscountPct } from '@/lib/product-payment'
+import { loadProductVariants, hasVariantChoice, adminVariant, resolveRequestVariant, withVariantTitle, orderErrorMessage } from '@/lib/request-variants'
 import { syncRequestDeliveries } from '@/lib/request-deliveries'
 import { buildMiddlewareShipping, resolveOffice, resolveCity } from '@/lib/courier-offices'
 import { createOrder, fetchVariantComponents } from '@/lib/shopify'
@@ -49,6 +50,19 @@ async function buildShipping(req, influencerName) {
   return { ok: true, methodLabel, firstName, lastName, shippingAddress, noteAttributes: mw.noteAttributes }
 }
 
+// Колоните за избрания вариант (ако миграцията е пусната) — за select заявките
+const variantSelect = async () => ((await variantChoiceSupported()) ? ' shopify_variant_id, variant_title, variant_price,' : '')
+
+// Какво се записва в заявката за варианта, с който е създадена поръчката.
+// Продукт с един вариант („Default Title“) не записва нищо.
+const variantColumns = (chosen) => (chosen?.title
+  ? {
+      shopify_variant_id: chosen.variantId,
+      variant_title:      chosen.title,
+      ...(chosen.price != null ? { variant_price: chosen.price } : {}),
+    }
+  : {})
+
 // Построява Shopify line items за дадена бройка от продукт.
 // Ако вариантът е bundle (Shopify Bundles), го разгъва на компонентните варианти —
 // Shopify не приема bundle вариант директно в поръчка. Цялата цена/бр. на пакета
@@ -78,7 +92,7 @@ async function buildProductLineItems({ variantId, quantity, unitPrice, baseTitle
 // ?count=pending → връща само { count } за badge
 // ?status=all → връща всичко
 export async function GET(request) {
-  const PM = ((await productPaymentSupported()) ? ' payment_method,' : '') + ((await partialPaymentSupported()) ? ' paid_from_commission,' : '')
+  const PM = ((await productPaymentSupported()) ? ' payment_method,' : '') + ((await partialPaymentSupported()) ? ' paid_from_commission,' : '') + (await variantSelect())
   const { searchParams } = new URL(request.url)
   const count  = searchParams.get('count')
   const status = searchParams.get('status') // 'all' | undefined
@@ -131,21 +145,31 @@ export async function GET(request) {
     }
   }))
 
+  // Чакащите: вариантите на продукта (цвят, размер…) с наличността им в Shopify —
+  // за избор/смяна на варианта при създаване на поръчката
+  const pendingProductIds = withMw.filter(r => r.status === 'pending').map(r => r.product?.shopify_product_id)
+  const variantsByProduct = pendingProductIds.length ? await loadProductVariants(pendingProductIds) : null
+  const withVariants = withMw.map(r => {
+    if (r.status !== 'pending') return r
+    const variants = variantsByProduct?.[String(r.product?.shopify_product_id)]
+    return hasVariantChoice(variants) ? { ...r, variants: variants.map(adminVariant) } : r
+  })
+
   // Изпратените получават статуса на пратката от Shopify (товарителница, в движение, …)
-  return NextResponse.json(withMw.map(r =>
+  return NextResponse.json(withVariants.map(r =>
     r.status === 'sent_to_shopify' && r.shopify_draft_order_id
       ? { ...r, shipment: shipments[String(r.shopify_draft_order_id)] || null }
       : r
   ))
 }
 
-// PATCH { id, action: 'approve' | 'cancel' | 'fulfilled' [, notes] }
+// PATCH { id, action: 'approve' | 'cancel' | 'fulfilled' [, notes] [, variant_id] }
 // approve → създава Shopify Draft Order и записва ID + статус = sent_to_shopify
 // cancel  → status = cancelled (освобождава cooldown-а, ако трябва)
 // fulfilled → status = fulfilled, fulfilled_at = now
 export async function PATCH(request) {
-  const PM = ((await productPaymentSupported()) ? ' payment_method,' : '') + ((await partialPaymentSupported()) ? ' paid_from_commission,' : '')
-  const { id, action, notes, location: body_location } = await request.json()
+  const PM = ((await productPaymentSupported()) ? ' payment_method,' : '') + ((await partialPaymentSupported()) ? ' paid_from_commission,' : '') + (await variantSelect())
+  const { id, action, notes, location: body_location, variant_id: body_variant_id } = await request.json()
   if (!id || !action) return NextResponse.json({ error: 'Липсват полета' }, { status: 400 })
 
   // Зареждаме заявката с product + influencer info
@@ -213,11 +237,12 @@ export async function PATCH(request) {
     if (req.status !== 'pending') {
       return NextResponse.json({ error: 'Заявката не е в статус pending' }, { status: 400 })
     }
-    if (!req.product?.shopify_variant_id) {
-      return NextResponse.json({
-        error: 'Продуктът няма Shopify variant ID — пусни „🔄 Refresh from Shopify" в каталога.',
-      }, { status: 400 })
-    }
+    // Кой вариант влиза в поръчката: изборът на админа → изборът на инфлуенсъра →
+    // вариантът по подразбиране (само при продукт с един вариант)
+    const variantsByProduct = await loadProductVariants([req.product?.shopify_product_id])
+    const chosen = resolveRequestVariant(req, body_variant_id, variantsByProduct?.[String(req.product?.shopify_product_id)])
+    if (!chosen.ok) return NextResponse.json({ error: chosen.error }, { status: 400 })
+    const productTitle = withVariantTitle(req.product.name, chosen.title)
 
     // Подготвяме line_items с директни override-нати цени.
     // На реални Orders applied_discount НЕ работи (само на Draft Orders).
@@ -225,23 +250,23 @@ export async function PATCH(request) {
     const unitPrice = Number(req.product.price || 0)
     // Договорената цена от заявката (включва индивидуалната отстъпка на инфлуенсъра)
     const unitPaid  = agreedUnitPrice(req)
-    const pctLabel  = agreedDiscountPct(req)
+    const pctLabel  = agreedDiscountPct({ ...req, variant_price: chosen.price ?? req.variant_price })
 
     let shopifyOrder
     try {
       const lineItems = [
         ...await buildProductLineItems({
-          variantId: req.product.shopify_variant_id,
+          variantId: chosen.variantId,
           quantity:  req.free_quantity,
           unitPrice: 0,
-          baseTitle: req.product.name,
+          baseTitle: productTitle,
           suffix:    '(безплатно — инфлуенсър)',
         }),
         ...await buildProductLineItems({
-          variantId: req.product.shopify_variant_id,
+          variantId: chosen.variantId,
           quantity:  req.paid_quantity,
           unitPrice: unitPaid,
-          baseTitle: req.product.name,
+          baseTitle: productTitle,
           suffix:    `(-${pctLabel}% инфлуенсър)`,
         }),
       ]
@@ -252,7 +277,7 @@ export async function PATCH(request) {
 
       const noteLines = [
         `Заявка от инфлуенсър: ${req.influencer.name} (${req.influencer.promo_code})`,
-        `Продукт: ${req.product.name}`,
+        `Продукт: ${productTitle}`,
         `Безплатно: ${req.free_quantity} бр., платено: ${req.paid_quantity} бр.`,
         `Сума за плащане: ${Number(req.paid_total).toFixed(2)} €`,
         ...(commissionPart(req) > 0
@@ -293,9 +318,7 @@ export async function PATCH(request) {
         payment: { fromCommission: commissionPart(req) },
       })
     } catch (err) {
-      return NextResponse.json({
-        error: `Shopify Order error: ${err.message}`,
-      }, { status: 502 })
+      return NextResponse.json({ error: orderErrorMessage(err) }, { status: 502 })
     }
 
     const { data, error } = await supabaseAdmin
@@ -303,6 +326,7 @@ export async function PATCH(request) {
       .update({
         status:                  'sent_to_shopify',
         shopify_draft_order_id:  String(shopifyOrder?.id || ''),
+        ...(await variantChoiceSupported() ? variantColumns(chosen) : {}),
       })
       .eq('id', id)
       .select()
@@ -327,14 +351,16 @@ export async function PATCH(request) {
 //   ids:            [uuid, ...]                        // >= 1 заявка
 //   shippingFromId: uuid                               // от коя заявка да е доставката (по подразб. първата)
 //   overrides:      { [requestId]: { paidUnitPrice } } // нова цена/бр. за платените бройки (0 = безплатно)
+//   variants:       { [requestId]: variantId }         // избран вариант (цвят, размер…) за заявката
 //   extras:         [{ variantId, quantity, price, name }] // доп. продукти (price по подразб. 0)
 // }
 export async function POST(request) {
-  const PM = ((await productPaymentSupported()) ? ' payment_method,' : '') + ((await partialPaymentSupported()) ? ' paid_from_commission,' : '')
+  const PM = ((await productPaymentSupported()) ? ' payment_method,' : '') + ((await partialPaymentSupported()) ? ' paid_from_commission,' : '') + (await variantSelect())
   const body = await request.json()
   const ids = Array.isArray(body.ids) ? [...new Set(body.ids.filter(Boolean))] : []
   const overrides = body.overrides || {}
   const extras = Array.isArray(body.extras) ? body.extras : []
+  const variantChoices = body.variants || {}
 
   if (ids.length < 1) {
     return NextResponse.json({ error: 'Избери поне 1 заявка' }, { status: 400 })
@@ -362,11 +388,14 @@ export async function POST(request) {
   if (new Set(reqs.map(r => r.influencer?.id)).size !== 1) {
     return NextResponse.json({ error: 'Заявките трябва да са от един и същ инфлуенсър.' }, { status: 400 })
   }
-  const missingVariant = reqs.find(r => !r.product?.shopify_variant_id)
-  if (missingVariant) {
-    return NextResponse.json({
-      error: `Продукт „${missingVariant.product?.name}" няма Shopify variant ID — пусни „🔄 Refresh from Shopify" в каталога.`,
-    }, { status: 400 })
+  // Кой вариант влиза в поръчката за всяка заявка: изборът на админа → изборът на
+  // инфлуенсъра → вариантът по подразбиране (само при продукт с един вариант)
+  const variantsByProduct = await loadProductVariants(reqs.map(r => r.product?.shopify_product_id))
+  const chosenById = {}
+  for (const r of reqs) {
+    const chosen = resolveRequestVariant(r, variantChoices[r.id], variantsByProduct?.[String(r.product?.shopify_product_id)])
+    if (!chosen.ok) return NextResponse.json({ error: chosen.error }, { status: 400 })
+    chosenById[r.id] = chosen
   }
 
   const influencer = reqs[0].influencer
@@ -385,31 +414,33 @@ export async function POST(request) {
       : defaultPaid
 
     const isFree = paidUnit <= 0
+    const chosen = chosenById[r.id]
+    const productTitle = withVariantTitle(r.product.name, chosen.title)
     try {
       lineItems.push(...await buildProductLineItems({
-        variantId: r.product.shopify_variant_id,
+        variantId: chosen.variantId,
         quantity:  r.free_quantity,
         unitPrice: 0,
-        baseTitle: r.product.name,
+        baseTitle: productTitle,
         suffix:    '(безплатно — инфлуенсър)',
       }))
       lineItems.push(...await buildProductLineItems({
-        variantId: r.product.shopify_variant_id,
+        variantId: chosen.variantId,
         quantity:  r.paid_quantity,
         unitPrice: paidUnit,
-        baseTitle: r.product.name,
+        baseTitle: productTitle,
         suffix:    isFree
           ? '(безплатно — инфлуенсър)'
-          : `(-${agreedDiscountPct(r)}% инфлуенсър)`,
+          : `(-${agreedDiscountPct({ ...r, variant_price: chosen.price ?? r.variant_price })}% инфлуенсър)`,
       }))
     } catch (err) {
-      return NextResponse.json({ error: `Shopify Order error: ${err.message}` }, { status: 502 })
+      return NextResponse.json({ error: orderErrorMessage(err) }, { status: 502 })
     }
     const reqPaidTotal = paidUnit * r.paid_quantity
     updatedTotals[r.id] = Number(reqPaidTotal.toFixed(2))
     combinedPaid += reqPaidTotal
     productLines.push(
-      `- ${r.product.name}: безплатно ${r.free_quantity} бр., платено ${r.paid_quantity} бр. (${reqPaidTotal.toFixed(2)} €)`
+      `- ${productTitle}: безплатно ${r.free_quantity} бр., платено ${r.paid_quantity} бр. (${reqPaidTotal.toFixed(2)} €)`
     )
   }
 
@@ -431,7 +462,7 @@ export async function POST(request) {
       extraLines.push(`- ${ex.name || 'Продукт'}: ${qty} бр. (${(price * qty).toFixed(2)} €)`)
     }
   } catch (err) {
-    return NextResponse.json({ error: `Shopify Order error: ${err.message}` }, { status: 502 })
+    return NextResponse.json({ error: orderErrorMessage(err) }, { status: 502 })
   }
 
   // Колко от сумата е платено от комисионната (paid_total вече е с override-натата цена)
@@ -486,11 +517,12 @@ export async function POST(request) {
       payment: { fromCommission },
     })
   } catch (err) {
-    return NextResponse.json({ error: `Shopify Order error: ${err.message}` }, { status: 502 })
+    return NextResponse.json({ error: orderErrorMessage(err) }, { status: 502 })
   }
 
   // Всички обединени заявки сочат към една и съща Shopify поръчка
   const partialOk = await partialPaymentSupported()
+  const variantOk = await variantChoiceSupported()
   const orderId = String(shopifyOrder?.id || '')
   const results = await Promise.all(reqs.map(r =>
     supabaseAdmin
@@ -500,6 +532,7 @@ export async function POST(request) {
         shopify_draft_order_id: orderId,
         paid_total:             updatedTotals[r.id],
         ...(commissionById[r.id] !== undefined && partialOk ? { paid_from_commission: commissionById[r.id] } : {}),
+        ...(variantOk ? variantColumns(chosenById[r.id]) : {}),
       })
       .eq('id', r.id)
   ))
